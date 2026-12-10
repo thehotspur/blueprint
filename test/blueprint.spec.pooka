@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module blueprint_test
+
+import hotspur as app
+import blueprint
+import hotspur/diagnostics
+import pooka/bit_array
+import pooka/http
+import pooka/json.{JObject, JString}
+import pooka/list
+import pooka/string
+
+_api() -> List(app.Route) {
+  let schema = JObject([#("type", JString("object"))])
+  [
+    app.get("/api/books", fn(_) { http.json(200, "[]") }).named(
+      "Books.index"
+    ).documented(app.Contract("List books", schema, None)),
+    app.get("/api/private", fn(_) { http.json(200, "{}") }).named(
+      "Private.index"
+    )
+  ]
+}
+
+_get(routes: List(app.Route), path: String) -> http.Response {
+  app.dispatch(
+    routes,
+    app.Environment.Development,
+    http.default_request().with_path(path)
+  )
+}
+
+_text(response: http.Response) -> String {
+  let assert Ok(text) = bit_array.to_string(response.body)
+  text
+}
+
+test "development mounts the explorer, its document and its assets at the base" {
+  let routes = blueprint.mount(
+    "/docs",
+    "Books API",
+    _api(),
+    app.Environment.Development
+  )
+  let page = _get(routes, "/docs")
+  let document = _get(routes, "/docs/openapi.json")
+  let script = _get(routes, "/docs/blueprint.js")
+  let style = _get(routes, "/docs/blueprint.css")
+  assert page.status == 200
+  assert string.contains(_text(page), "<title>Books API · API docs</title>")
+  assert string.contains(_text(page), "src=\"/docs/blueprint.js\" defer")
+  assert document.status == 200
+  assert string.contains(_text(document), "\"/api/books\"")
+  assert string.contains(_text(document), "\"summary\":\"List books\"")
+  assert !string.contains(_text(document), "/api/private")
+  assert script.status == 200
+  assert script.header("content-type") == Some("text/javascript; charset=utf-8")
+  assert string.contains(_text(script), "SPDX-License-Identifier: Apache-2.0")
+  assert style.status == 200
+  assert style.header("content-type") == Some("text/css; charset=utf-8")
+  assert string.contains(_text(page), "data-base=\"/docs\"")
+  assert !string.contains(_text(page), "request-inspector")
+  assert string.contains(
+    _text(_get(routes, "/docs/requests")),
+    "request-inspector"
+  )
+}
+
+test "the explorer keeps the application's routes working" {
+  let routes = blueprint.mount(
+    "/docs",
+    "Books API",
+    _api(),
+    app.Environment.Development
+  )
+  assert _get(routes, "/api/books").text() == Ok("[]")
+  assert _get(routes, "/api/private").text() == Ok("{}")
+}
+
+test "the request monitor lists documented calls newest first" {
+  let routes = blueprint.mount(
+    "/docs",
+    "Books API",
+    _api(),
+    app.Environment.Development
+  )
+  let _ = _get(routes, "/api/books")
+  let _ = _get(routes, "/api/private")
+  let _ = _get(routes, "/api/books")
+  let recent = _text(_get(routes, "/docs/requests.json"))
+  assert string.starts_with(
+    recent,
+    "[{\"method\":\"GET\",\"path\":\"/api/books\",\"status\":200"
+  )
+  assert list.length(string.split(recent, "\"path\"")) == 3
+  assert !string.contains(recent, "/api/private")
+}
+
+test "the monitor keeps only the latest fifty requests" {
+  let routes = blueprint.mount(
+    "/docs",
+    "Books API",
+    _api(),
+    app.Environment.Development
+  )
+  list.each(list.range(0, 60), fn(_) {
+    let _ = _get(routes, "/api/books")
+    Nil
+  })
+  let recent = _text(_get(routes, "/docs/requests.json"))
+  assert list.length(string.split(recent, "\"path\"")) == 51
+}
+
+test "the explorer is absent outside development" {
+  let production = blueprint.mount(
+    "/docs",
+    "Books API",
+    _api(),
+    app.Environment.Production
+  )
+  let testing = blueprint.mount(
+    "/docs",
+    "Books API",
+    _api(),
+    app.Environment.Test
+  )
+  assert list.length(production) == 2
+  assert list.length(testing) == 2
+  let page = app.dispatch(
+    production,
+    app.Environment.Production,
+    http.default_request().with_path("/docs")
+  )
+  assert page.status == 404
+}
+
+test "an unusable base path leaves the routes unmounted" {
+  assert list.length(
+    blueprint.mount("docs", "API", _api(), app.Environment.Development)
+  ) == 2
+  assert list.length(
+    blueprint.mount("/docs/", "API", _api(), app.Environment.Development)
+  ) == 2
+  assert list.length(
+    blueprint.mount("/do cs", "API", _api(), app.Environment.Development)
+  ) == 2
+}
+
+test "documented crashes link to the same request ID stored by the monitor" {
+  let crash = app.get("/broken", fn(_) -> http.Response {
+    panic as "test failure"
+  }).documented(app.Contract("Broken", json.JObject([]), None))
+  let routes = blueprint.mount(
+    "/docs",
+    "Example",
+    [crash],
+    app.Environment.Development
+  )
+  let request = http.default_request().with_path("/broken").with_header(
+    "x-request-id",
+    "forged"
+  )
+  let response = app.dispatch(routes, app.Environment.Development, request)
+  let assert Some(id) = response.header("x-request-id")
+  assert string.starts_with(id, "req_")
+  assert id != "forged"
+  assert string.contains(_text(response), "/docs/requests#request-" + id)
+  assert string.contains(
+    _text(_get(routes, "/docs/requests.json")),
+    "\"request_id\":\"" + id + "\""
+  )
+  let assert Some(next) = _get(routes, "/broken").header("x-request-id")
+  assert id != next
+}
+
+test "request inspection retains a bounded timeline and omits response contents" {
+  let observed = app.get("/api/observe", fn(_) {
+    list.each(list.range(0, 100), fn(_) { diagnostics.phase("Safe marker") })
+    http.json(200, "{\"value\":\"private-payload\"}")
+      .with_header("set-cookie", "secret=private-cookie")
+  }).documented(app.Contract("Observe", JObject([]), None))
+  let routes = blueprint.mount(
+    "/docs",
+    "Example",
+    [observed],
+    app.Environment.Development
+  )
+  let request = http.default_request().with_path("/api/observe").with_query(
+    [#("token", "private-query")]
+  )
+  let response = app.dispatch(routes, app.Environment.Development, request)
+  let assert Some(id) = response.header("x-request-id")
+  let path = "/docs/requests/" + id
+  let detail = _get(routes, path)
+  let data = _text(detail)
+  assert detail.status == 200
+  assert detail.header("cache-control") == Some("no-store")
+  assert string.contains(data, "\"route\":\"/api/observe\"")
+  assert string.contains(data, "\"content_type\":\"application/json\"")
+  assert string.contains(data, "\"body_bytes\":")
+  assert string.contains(data, "Request received")
+  assert string.contains(data, "Response ready")
+  assert list.length(string.split(data, "\"label\"")) == 33
+  assert !string.contains(data, "private-")
+  assert _get(routes, "/docs/requests/unknown").status == 404
+  let production_routes = blueprint.mount(
+    "/docs",
+    "Example",
+    [observed],
+    app.Environment.Production
+  )
+  assert app.dispatch(
+    production_routes,
+    app.Environment.Production,
+    http.default_request().with_path(path)
+  ).status == 404
+}

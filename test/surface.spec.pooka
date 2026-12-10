@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Public functions of the spurs that the feature tests reach only
+// indirectly.
+
+module surface_test
+
+import hotspur as app
+import pooka/http
+import pooka/list
+import blueprint
+
+test "the API explorer can sit apart from its tools" {
+  let routes = [app.get("/books", fn(_request) { http.json(200, "[]") })]
+  let mounted = blueprint.mount_tools(
+    "/docs",
+    "/docs/tools",
+    "Catalogue API",
+    routes,
+    app.Environment.Development
+  )
+  assert list.length(mounted) > list.length(routes)
+  assert blueprint.mount_tools(
+    "/docs",
+    "/docs/tools",
+    "Catalogue API",
+    routes,
+    app.Environment.Production
+  ) == routes
+}

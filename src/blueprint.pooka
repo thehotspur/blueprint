@@ -1,0 +1,616 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Hotspur's API docs: a development page for the documented routes.
+////
+//// The page reads the app's OpenAPI document, lists each operation with its
+//// parameters and schemas, sends real requests from the browser, and shows
+//// the last 50 calls to documented routes. It is mounted only in
+//// development.
+////
+//// ```pooka
+//// module main
+////
+//// import hotspur as app
+//// import pooka/http
+//// import pooka/list
+//// import blueprint
+////
+//// main() {
+////   let routes = [app.get("/books", fn(_request) { http.json(200, "[]") })]
+////   let routes = blueprint.mount("/docs", "Catalogue API", routes, app.Environment.Development)
+////   assert list.length(routes) > 1
+//// }
+//// ```
+
+module blueprint
+
+import hotspur as app
+import hotspur/inspection
+import hotspur/development
+import hotspur/diagnostics
+import hotspur/theme
+import pooka/otp/system
+import pooka/file
+import pooka/bit_array
+import pooka/encoding
+import pooka/hash
+import pooka/http
+import pooka/int
+import pooka/json.{JArray, JBool, JInt, JObject, JString, Json}
+import pooka/list
+import pooka/otp
+import pooka/otp/ets
+import pooka/string
+import pooka/time
+import whiplash/body
+
+// The 50 most recent requests, in slots reused in turn, with a revision
+// number that changes whenever the history does. The process that mounts the
+// docs owns the tables, so a restart clears the history.
+class _History(
+  entries: ets.Table(Int, _Entry),
+  counters: ets.Table(String, Int),
+  resolved: ets.Table(String, Int),
+)
+
+class _Entry(
+  sequence: Int,
+  method: String,
+  path: String,
+  status: Int,
+  elapsed: Int,
+  request_id: String,
+  detail: String,
+  category: String,
+  seen: Int,
+)
+
+_limit() -> Int {
+  50
+}
+
+_public() -> ets.Options {
+  ets.Options(
+    ets.Kind.Set,
+    ets.Access.Public,
+    False,
+    ets.WriteConcurrency.Enabled,
+    False,
+    False,
+  )
+}
+
+_history() -> _History {
+  let assert Ok(entries) = ets.create_with(_public())
+  let assert Ok(counters) = ets.create_with(_public())
+  let assert Ok(resolved) = ets.create_with(_public())
+  _History(entries, counters, resolved)
+}
+
+_record(
+  history: _History,
+  method: String,
+  path: String,
+  status: Int,
+  elapsed: Int,
+  request_id: String,
+  detail: String,
+  category: String,
+) -> Nil {
+  let assert Ok(sequence) = ets.increment(history.counters, "counter", 1, 0)
+  let entry = _Entry(
+    sequence,
+    method,
+    path,
+    status,
+    elapsed,
+    request_id,
+    detail,
+    category,
+    time.now().milliseconds,
+  )
+  let _ = ets.insert(history.entries, sequence % _limit(), entry)
+  _bump(history)
+}
+
+_bump(history: _History) -> Nil {
+  let _ = ets.increment(history.counters, "revision", 1, 0)
+  Nil
+}
+
+_entries(history: _History) -> List(_Entry) {
+  match ets.entries(history.entries) {
+    Ok(rows) -> list.map(rows, fn(row: #(Int, _Entry)) { row.1 })
+    Error(_) -> []
+  }
+}
+
+// Newest first.
+_recent_entries(history: _History) -> List(
+  #(String, String, Int, Int, String, String, Int)
+) {
+  _entries(history)
+  |> list.sort_by(fn(left: _Entry, right: _Entry) {
+    int.compare(right.sequence, left.sequence)
+  })
+  |> list.map(fn(entry: _Entry) {
+    #(
+      entry.method,
+      entry.path,
+      entry.status,
+      entry.elapsed,
+      entry.request_id,
+      entry.category,
+      entry.seen,
+    )
+  })
+}
+
+_details(history: _History, id: String) -> Option(String) {
+  match list.find(_entries(history), fn(entry: _Entry) {
+    entry.request_id == id
+  }) {
+    Some(entry) -> Some(entry.detail)
+    None -> None
+  }
+}
+
+_version(history: _History) -> Int {
+  match ets.lookup(history.counters, "revision") {
+    Ok([revision, ..]) -> revision
+    _ -> 0
+  }
+}
+
+// Server errors on the same route, with the same status and category, share
+// one ID.
+_error_id(method: String, path: String, status: Int, category: String) -> String {
+  let key = json.encode(
+    JArray([JString(method), JString(path), JInt(status), JString(category)]),
+  )
+  encoding.to_hex(hash.sha256(bit_array.from_string(key)))
+}
+
+_latest_error(history: _History, id: String) -> Int {
+  list.fold(_entries(history), 0, fn(latest, entry: _Entry) {
+    let matches =
+    entry.status >= 500 && entry.status < 600 && entry.sequence > latest && _error_id(
+      entry.method,
+      entry.path,
+      entry.status,
+      entry.category,
+    ) == id
+    match matches {
+      True -> entry.sequence
+      False -> latest
+    }
+  })
+}
+
+_resolution(history: _History, id: String) -> Bool {
+  match ets.lookup(history.resolved, id) {
+    Ok([through, ..]) -> _latest_error(history, id) <= through
+    _ -> False
+  }
+}
+
+// Mark an error resolved through its latest occurrence, keeping the 50 most
+// recent marks; or reopen it.
+_resolve(history: _History, id: String, resolved: Bool) -> Bool {
+  match _latest_error(history, id) {
+    0 -> False
+    sequence -> {
+      let _ = match resolved {
+        True -> {
+          let _ = ets.insert(history.resolved, id, sequence)
+          let marks = match ets.entries(history.resolved) {
+            Ok(rows) -> list.sort_by(
+              rows,
+              fn(left: #(String, Int), right: #(String, Int)) {
+                int.compare(right.1, left.1)
+              }
+            )
+            Error(_) -> []
+          }
+          list.each(list.drop(marks, _limit()), fn(mark: #(String, Int)) {
+            let _ = ets.delete(history.resolved, mark.0)
+            Nil
+          })
+        }
+        False -> {
+          let _ = ets.delete(history.resolved, id)
+          Nil
+        }
+      }
+      _bump(history)
+      True
+    }
+  }
+}
+
+/// Serve the API docs at `base` in development, ahead of the routes they
+/// describe. In test and production, and for a base that is not a plain
+/// path (`/docs`, `/api/docs`), the routes come back unchanged.
+///
+/// ```pooka
+/// module main
+///
+/// import hotspur as app
+/// import pooka/http
+/// import pooka/list
+/// import blueprint
+///
+/// main() {
+///   let routes = [app.get("/books", fn(_request) { http.json(200, "[]") })]
+///   let routes = blueprint.mount("/docs", "Catalogue API", routes, app.Environment.Development)
+///   assert list.length(routes) > 1
+/// }
+/// ```
+mount(
+  base: String,
+  title: String,
+  routes: List(app.Route),
+  environment: app.Environment
+) -> List(app.Route) {
+  mount_tools(base, "", title, routes, environment)
+}
+
+/// Mount the explorer and its request tools on distinct pages.
+mount_tools(
+  base: String,
+  tools: String,
+  title: String,
+  routes: List(app.Route),
+  environment: app.Environment
+) -> List(app.Route) {
+  let monitor = match tools {
+    "" -> base + "/requests"
+    _ -> tools + "/requests"
+  }
+  match environment == app.Environment.Development && _valid_base(base) {
+    False -> routes
+    True -> {
+      let history = _history()
+      let specification = json.encode(inspection.openapi(routes, title))
+      let api = list.map(routes, fn(route) {
+        match #(tools, route.contract) {
+          #("", None) -> route
+          _ -> _instrument(route, history, monitor)
+        }
+      })
+      list.concat(
+        [
+          app.get(base, fn(_) { _page(base, tools, monitor, title) }).named(
+            "ApiDocs.index"
+          ),
+          app.get(monitor, fn(_) { _monitor_page(base, tools, monitor, False) }).named(
+            "ApiDocs.monitor"
+          ),
+          app.get(base + "/openapi.json", fn(_) {
+            http.json(200, specification).with_header(
+              "cache-control",
+              "no-store"
+            )
+          }).named("ApiDocs.openapi"),
+          app.development_stream(base + "/events", fn() { _events(history) }),
+          app.get(base + "/requests.json", fn(_) { _recent(history) }).named(
+            "ApiDocs.requests"
+          ),
+          app.get_named(base + "/requests/:id", fn(_, params) {
+            match params.get("id") {
+              Some(id) -> _request_detail(history, id)
+              None -> http.text(404, "Request history entry not found")
+            }
+          }).named("ApiDocs.request"),
+          app.get(base + "/hotspur.css", fn(_) {
+            http.Response(
+              200,
+              [
+                #("content-type", "text/css; charset=utf-8"),
+                #("cache-control", "no-store"),
+                #("x-content-type-options", "nosniff")
+              ],
+              <<theme.css():utf8>>
+            )
+          }).named("ApiDocs.theme"),
+          app.get(base + "/blueprint.css", fn(_) {
+            _serve("blueprint.css", "text/css; charset=utf-8")
+          }).named("ApiDocs.style"),
+          app.get(base + "/blueprint.js", fn(_) {
+            _serve("blueprint.js", "text/javascript; charset=utf-8")
+          }).named("ApiDocs.script")
+        ],
+        list.concat(_error_routes(base, tools, monitor, history), api)
+      )
+    }
+  }
+}
+
+_error_routes(base: String, tools: String, monitor: String, history: _History) -> List(
+  app.Route
+) {
+  match tools {
+    "" -> []
+    _ -> [
+      app.get(tools + "/errors", fn(_) {
+        _monitor_page(base, tools, monitor, True)
+      }).named("DevTools.errors"),
+      app.get_named(tools + "/errors/:id", fn(_, params) {
+        match params.get("id") {
+          Some(id) -> _shell(
+            base,
+            tools,
+            monitor,
+            "Error detail",
+            "<a class=\"raw\" href=\"" + tools + "/errors\">Back to error tracker</a>",
+            "<main class=\"sheet incident\" id=\"error-detail\" data-id=\"" +
+            development.escape_html(id) + "\"><p role=\"status\">Loading error…</p></main>"
+          )
+          None -> http.text(404, "Error group not found")
+        }
+      }).named("DevTools.error"),
+      app.post_named(tools + "/errors/:id/:state", fn(request, params) {
+        // A custom header restricts mutations to same-origin browser scripts.
+        match #(
+          request.header("x-hotspur-error-action"),
+          request.header("sec-fetch-site")
+        ) {
+          #(Some("1"), None) | #(Some("1"), Some("same-origin")) -> match #(
+            params.get("id"),
+            params.get("state")
+          ) {
+            #(Some(id), Some("resolved")) -> _set_resolution(history, id, True)
+            #(Some(id), Some("unresolved")) -> _set_resolution(
+              history,
+              id,
+              False
+            )
+            _ -> http.text(404, "Error action not found")
+          }
+          _ -> http.text(403, "Missing error action header")
+        }
+      }).named("DevTools.errorStatus")
+    ]
+  }
+}
+
+_set_resolution(history: _History, id: String, resolved: Bool) -> http.Response {
+  match _resolve(history, id, resolved) {
+    True -> http.json(200, json.encode(JBool(resolved)))
+    False -> http.text(404, "Error group not found")
+  }
+}
+
+_valid_base(path: String) -> Bool {
+  string.starts_with(path, "/") && !string.ends_with(path, "/") &&
+  !string.contains(path, "//") && list.all(string.to_list(path), fn(c) {
+    c == 47 || c == 45 || c == 95 ||
+    c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+  })
+}
+
+_instrument(route: app.Route, history: _History, base: String) -> app.Route {
+  let method = http.method_to_string(route.method)
+  // `with_action` keeps what kind of route it is, such as an upload route.
+  route.with_action(fn(request) {
+    diagnostics.monitor(base)
+    diagnostics.after_response(fn(response, timeline, elapsed) {
+      let detail = _response_detail(method, route.path, response, timeline)
+      _record(
+        history,
+        method,
+        route.path,
+        response.status,
+        elapsed,
+        diagnostics.request_id(),
+        detail,
+        diagnostics.failure_kind()
+      )
+    })
+    diagnostics.controller(fn() { route.action(request) })
+  })
+}
+
+_response_detail(
+  method: String,
+  path: String,
+  response: http.Response,
+  timeline: List(#(String, Int))
+) -> String {
+  let media = match response.header("content-type") {
+    Some(value) -> match string.split(value, ";") {
+      [first, ..] -> string.slice(first, 0, 100)
+      [] -> ""
+    }
+    None -> ""
+  }
+  let stages = list.map(timeline, fn(event) {
+    let encoded: Json = JObject(
+      [#("label", JString(event.0)), #("elapsed_us", JInt(event.1))]
+    )
+    encoded
+  })
+  let #(message, source, stack) = match diagnostics.failure_detail() {
+    Some(detail) -> detail
+    None -> #("", "", [])
+  }
+  let frames = list.map(stack, fn(step: diagnostics.Step) {
+    let frame: Json = JObject([
+      #("label", JString(step.label)),
+      #("place", JString(step.place)),
+      #("app", JBool(step.own))
+    ])
+    frame
+  })
+  json.encode(JObject([
+    #("message", JString(message)),
+    #("source", JString(source)),
+    #("stack", JArray(frames)),
+    #("method", JString(method)),
+    #("route", JString(path)),
+    #("status", JInt(response.status)),
+    #("content_type", JString(media)),
+    #("body_bytes", JInt(bit_array.byte_size(response.body))),
+    #("timeline", JArray(stages))
+  ]))
+}
+
+_request_detail(history: _History, id: String) -> http.Response {
+  let reply = match _details(history, id) {
+    Some(detail) -> http.json(200, detail)
+    None -> http.text(404, "Request history entry not found")
+  }
+  reply.with_header("cache-control", "no-store")
+}
+
+// Push invalidations only. Each stream reads the bounded ring's revision,
+// so writes never queue messages behind a slow or disconnected browser.
+_events(history: _History) -> body.Stream {
+  body.Stream(200, body.event_headers(), fn(output) {
+    let revision = _version(history)
+    let _ = output.event(
+      body.Event("changed", None, Some("history"), Some(1500))
+    )?
+    _changes(history, output, revision, 0)
+  })
+}
+
+_changes(history: _History, output: body.Output, previous: Int, idle: Int) -> Result(
+  Nil,
+  String
+) {
+  otp.sleep(500)
+  let current = _version(history)
+  match current == previous {
+    False -> {
+      let _ = output.event(body.Event("changed", None, Some("history"), None))?
+      _changes(history, output, current, 0)
+    }
+    True if idle >= 29 -> {
+      let _ = output.heartbeat("waiting")?
+      _changes(history, output, current, 0)
+    }
+    True -> _changes(history, output, current, idle + 1)
+  }
+}
+
+_recent(history: _History) -> http.Response {
+  let entries = list.map(_recent_entries(history), fn(entry) {
+    let #(method, path, status, elapsed, id, category, seen) = entry
+    let group = match status >= 500 && status < 600 {
+      True -> _error_id(method, path, status, category)
+      False -> ""
+    }
+    JObject([
+      #("method", JString(method)),
+      #("path", JString(path)),
+      #("status", JInt(status)),
+      #("duration_us", JInt(elapsed)),
+      #("request_id", JString(id)),
+      #("category", JString(category)),
+      #("seen_at", JInt(seen)),
+      #("group_id", JString(group)),
+      #("resolved", JBool(group != "" && _resolution(history, group)))
+    ])
+  })
+  http.json(200, json.encode(JArray(entries))).with_header(
+    "cache-control",
+    "no-store"
+  )
+}
+
+_serve(name: String, content_type: String) -> http.Response {
+  match _asset(name) {
+    Some(bytes) -> http.Response(
+      200,
+      [
+        #("content-type", content_type),
+        #("cache-control", "no-store"),
+        #("x-content-type-options", "nosniff")
+      ],
+      bytes
+    )
+    None -> http.text(404, "API docs asset not found")
+  }
+}
+
+// Each tool is a separate page. Shared assets keep the palette consistent.
+_page(base: String, tools: String, monitor: String, title: String) -> http.Response {
+  let title = development.escape_html(title)
+  _shell(
+    base,
+    tools,
+    monitor,
+    title + " · API docs",
+    "<a class=\"raw\" href=\"" + base + "/openapi.json\">OpenAPI JSON</a>",
+    "<div class=\"layout\"><nav class=\"index\" id=\"route-index\" aria-label=\"Routes\">" +
+    "<input type=\"search\" id=\"filter\" placeholder=\"Filter routes\" aria-label=\"Filter routes\">" +
+    "<ol id=\"toc\"></ol></nav>" +
+    "<main id=\"explorer\"><div id=\"operations\"><p class=\"quiet\">Reading the API description…</p></div></main></div>"
+  )
+}
+
+_monitor_page(base: String, tools: String, monitor: String, failures: Bool) -> http.Response {
+  let #(title, filters, columns, mode) = match failures {
+    True -> #(
+      "Error tracker",
+      "<div class=\"error-filters\"><label>Search errors<input id=\"error-search\" type=\"search\" placeholder=\"Category or route\"></label>" +
+      "<label>Status<select id=\"request-filter\"><option value=\"all\">All statuses</option><option value=\"unresolved\">Unresolved</option><option value=\"resolved\">Resolved</option></select></label></div>",
+      "<th scope=\"col\">Error</th><th scope=\"col\">Last seen</th><th scope=\"col\">Occurrences</th><th scope=\"col\">Status</th>",
+      "blackbox"
+    )
+    False -> #(
+      "Recent requests",
+      "<label class=\"request-filter\">Filter requests <select id=\"request-filter\"><option value=\"all\">All</option><option value=\"4\">Client errors</option><option value=\"5\">Server errors</option></select></label>",
+      "<th scope=\"col\">Method</th><th scope=\"col\">Route</th><th scope=\"col\">Status</th><th class=\"num\" scope=\"col\">Time</th>",
+      "request-monitor"
+    )
+  }
+  _shell(
+    base,
+    tools,
+    monitor,
+    title,
+    "<a class=\"raw\" href=\"" + base + "\">API docs</a>",
+    "<main class=\"sheet monitor " + mode + "\">" + filters +
+    "<p id=\"monitor-state\" class=\"quiet\" aria-live=\"polite\">Waiting for requests.</p>" +
+    "<div class=\"route-table-wrap\"><table class=\"route-table monitor-table\"><thead><tr>" + columns + "</tr></thead>" +
+    "<tbody id=\"requests\"></tbody></table></div>" +
+    "<section id=\"request-inspector\" class=\"request-inspector\" aria-live=\"polite\" hidden></section></main>"
+  )
+}
+
+_shell(
+  base: String,
+  tools: String,
+  monitor: String,
+  title: String,
+  link: String,
+  content: String
+) -> http.Response {
+  let home = match tools {
+    "" -> ""
+    _ -> "<a class=\"raw\" href=\"" + tools + "\">Development tools</a> "
+  }
+  http.html(
+    200,
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + title + "</title>" +
+    "<link rel=\"stylesheet\" href=\"" + base + "/hotspur.css\"><link rel=\"stylesheet\" href=\"" + base + "/blueprint.css\"></head>" +
+    "<body data-base=\"" + base + "\" data-monitor=\"" + monitor + "\">" +
+    "<header class=\"top\"><div><small>Hotspur development</small><h1>" + title + " <span id=\"version\"></span></h1></div>" +
+    "<div>" + home + link + "</div></header>" + content +
+    "<script src=\"" + base + "/blueprint.js\" defer></script></body></html>"
+  ).with_header("cache-control", "no-store")
+}
+
+// One of this spur's browser files, by name, from its priv directory.
+_asset(name: String) -> Option(BitArray) {
+  match system.private_directory("blueprint") {
+    Some(directory) -> match file.read_bytes(directory + "/blueprint/" + name) {
+      Ok(bytes) -> Some(bytes)
+      Error(_) -> None
+    }
+    None -> None
+  }
+}
