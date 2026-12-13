@@ -37,7 +37,7 @@ _text(response: http.Response) -> String {
 }
 
 test "development mounts the explorer, its document and its assets at the base" {
-  let routes = blueprint.mount(
+  let routes = blueprint.routes(
     "/docs",
     "Books API",
     _api(),
@@ -68,7 +68,7 @@ test "development mounts the explorer, its document and its assets at the base" 
 }
 
 test "the explorer keeps the application's routes working" {
-  let routes = blueprint.mount(
+  let routes = blueprint.routes(
     "/docs",
     "Books API",
     _api(),
@@ -78,8 +78,8 @@ test "the explorer keeps the application's routes working" {
   assert _get(routes, "/api/private").text() == Ok("{}")
 }
 
-test "the request monitor lists documented calls newest first" {
-  let routes = blueprint.mount(
+test "the request monitor lists every call newest first" {
+  let routes = blueprint.routes(
     "/docs",
     "Books API",
     _api(),
@@ -93,12 +93,12 @@ test "the request monitor lists documented calls newest first" {
     recent,
     "[{\"method\":\"GET\",\"path\":\"/api/books\",\"status\":200"
   )
-  assert list.length(string.split(recent, "\"path\"")) == 3
-  assert !string.contains(recent, "/api/private")
+  assert list.length(string.split(recent, "\"path\"")) == 4
+  assert string.contains(recent, "/api/private")
 }
 
 test "the monitor keeps only the latest fifty requests" {
-  let routes = blueprint.mount(
+  let routes = blueprint.routes(
     "/docs",
     "Books API",
     _api(),
@@ -113,13 +113,13 @@ test "the monitor keeps only the latest fifty requests" {
 }
 
 test "the explorer is absent outside development" {
-  let production = blueprint.mount(
+  let production = blueprint.routes(
     "/docs",
     "Books API",
     _api(),
     app.Environment.Production
   )
-  let testing = blueprint.mount(
+  let testing = blueprint.routes(
     "/docs",
     "Books API",
     _api(),
@@ -137,13 +137,13 @@ test "the explorer is absent outside development" {
 
 test "an unusable base path leaves the routes unmounted" {
   assert list.length(
-    blueprint.mount("docs", "API", _api(), app.Environment.Development)
+    blueprint.routes("docs", "API", _api(), app.Environment.Development)
   ) == 2
   assert list.length(
-    blueprint.mount("/docs/", "API", _api(), app.Environment.Development)
+    blueprint.routes("/docs/", "API", _api(), app.Environment.Development)
   ) == 2
   assert list.length(
-    blueprint.mount("/do cs", "API", _api(), app.Environment.Development)
+    blueprint.routes("/do cs", "API", _api(), app.Environment.Development)
   ) == 2
 }
 
@@ -151,7 +151,7 @@ test "documented crashes link to the same request ID stored by the monitor" {
   let crash = app.get("/broken", fn(_) -> http.Response {
     panic as "test failure"
   }).documented(app.Contract("Broken", json.JObject([]), None))
-  let routes = blueprint.mount(
+  let routes = blueprint.routes(
     "/docs",
     "Example",
     [crash],
@@ -180,7 +180,7 @@ test "request inspection retains a bounded timeline and omits response contents"
     http.json(200, "{\"value\":\"private-payload\"}")
       .with_header("set-cookie", "secret=private-cookie")
   }).documented(app.Contract("Observe", JObject([]), None))
-  let routes = blueprint.mount(
+  let routes = blueprint.routes(
     "/docs",
     "Example",
     [observed],
@@ -204,7 +204,7 @@ test "request inspection retains a bounded timeline and omits response contents"
   assert list.length(string.split(data, "\"label\"")) == 33
   assert !string.contains(data, "private-")
   assert _get(routes, "/docs/requests/unknown").status == 404
-  let production_routes = blueprint.mount(
+  let production_routes = blueprint.routes(
     "/docs",
     "Example",
     [observed],
@@ -215,4 +215,49 @@ test "request inspection retains a bounded timeline and omits response contents"
     app.Environment.Production,
     http.default_request().with_path(path)
   ).status == 404
+}
+
+test "a failed request has its own page and reopens when it happens again" {
+  let dev = app.Environment.Development
+  let failing = [
+    app.get("/other-failure", fn(_) -> http.Response {
+      panic as "test failure"
+    })
+  ]
+  let routes = blueprint.routes("/docs", "Example", failing, dev)
+  let failure = app.dispatch(
+    routes,
+    dev,
+    http.default_request().with_path("/other-failure")
+  )
+  assert failure.status == 500
+  let assert Ok(failures) = app.dispatch(
+    routes,
+    dev,
+    http.default_request().with_path("/docs/errors")
+  ).text()
+  assert string.contains(failures, "Failed requests")
+  let assert Ok(history) = app.dispatch(
+    routes,
+    dev,
+    http.default_request().with_path("/docs/requests.json")
+  ).text()
+  let assert [_, group, ..] = string.split(history, "\"group_id\":\"")
+  let assert [id, ..] = string.split(group, "\"")
+  let path = "/docs/errors/" + id
+  let assert Ok(page) = app.dispatch(
+    routes,
+    dev,
+    http.default_request().with_path(path)
+  ).text()
+  assert string.contains(page, "Back to failed requests")
+  assert string.contains(page, "data-id=\"" + id + "\"")
+  let resolve = http.default_request().with_method(http.Post()).with_path(
+    path + "/resolved"
+  )
+  assert app.dispatch(routes, dev, resolve).status == 403
+  let resolve = resolve.with_header("x-hotspur-error-action", "1")
+  assert app.dispatch(routes, dev, resolve).text() == Ok("true")
+  let reopen = resolve.with_path(path + "/unresolved")
+  assert app.dispatch(routes, dev, reopen).text() == Ok("false")
 }

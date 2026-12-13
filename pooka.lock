@@ -2,7 +2,7 @@
 version = 1
 
 [requirements]
-hotspur = ">= 0.1.0 and < 0.2.0"
+hotspur = ">= 0.2.0 and < 1.0.0"
 pooka_http = ">= 1.0.0 and < 2.0.0"
 pooka_json = ">= 1.0.0 and < 2.0.0"
 pooka_otp = ">= 1.4.0 and < 2.0.0"
@@ -70,8 +70,8 @@ requirements = { pooka_http = ">= 1.0.0 and < 2.0.0", pooka_json = ">= 1.0.0 and
 
 [[packages]]
 name = "hotspur"
-version = "0.1.0"
-checksum = "51725662e7ca88e60a88247a7cce25f776f996f134f99daeba6703d190489229"
+version = "0.2.0"
+checksum = "ee0d655ee4b5f061ce7d83cc435ab7fe43c03ba2bf22f3c46461fe28338dc466"
 dependencies = ["arglet", "brochure", "cookiejar", "crayons", "curtain", "envolve", "formdata", "hiccup", "keystone", "loggit", "megaphone", "norman", "plurally", "pooka_http", "pooka_httpc", "pooka_json", "pooka_otp", "pooka_stdlib", "porch", "shapely", "socklet", "sqliter", "tattle", "ticktock", "tome", "tuck", "ushers", "whiplash"]
 requirements = { arglet = ">= 1.0.0 and < 2.0.0", brochure = ">= 1.0.0 and < 2.0.0", cookiejar = ">= 1.0.0 and < 2.0.0", crayons = ">= 1.0.0 and < 2.0.0", curtain = ">= 1.0.0 and < 2.0.0", envolve = ">= 1.0.0 and < 2.0.0", formdata = ">= 1.0.0 and < 2.0.0", hiccup = ">= 1.0.0 and < 2.0.0", keystone = ">= 1.0.0 and < 2.0.0", loggit = ">= 1.0.0 and < 2.0.0", megaphone = ">= 1.0.0 and < 2.0.0", norman = ">= 1.0.0 and < 2.0.0", plurally = ">= 1.0.0 and < 2.0.0", pooka_http = ">= 1.0.0 and < 2.0.0", pooka_httpc = ">= 1.0.0 and < 2.0.0", pooka_json = ">= 1.0.0 and < 2.0.0", pooka_otp = ">= 1.4.0 and < 2.0.0", pooka_stdlib = ">= 0.6.0 and < 1.0.0", porch = ">= 1.0.0 and < 2.0.0", shapely = ">= 1.0.0 and < 2.0.0", socklet = ">= 1.0.0 and < 2.0.0", sqliter = ">= 1.0.0 and < 2.0.0", tattle = ">= 1.0.0 and < 2.0.0", ticktock = ">= 1.0.0 and < 2.0.0", tome = ">= 1.0.0 and < 2.0.0", tuck = ">= 1.1.0 and < 2.0.0", ushers = ">= 1.0.0 and < 2.0.0", whiplash = ">= 1.1.0 and < 2.0.0" }
 

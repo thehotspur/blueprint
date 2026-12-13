@@ -8,7 +8,7 @@ An API explorer for Hotspur apps: a development page that lists the documented r
 ## Installation
 
 ```sh
-hotspur add spur blueprint
+hotspur install blueprint
 ```
 
 ## Usage
@@ -23,10 +23,14 @@ import blueprint
 
 main() {
   let routes = [app.get("/books", fn(_request) { http.json(200, "[]") })]
-  let routes = blueprint.mount("/docs", "Catalogue API", routes, app.Environment.Development)
-  assert list.length(routes) > 1
+  let application = app.Application(routes, [], [], app.Environment.Development, False)
+  let mounted = blueprint.mount(application)
+  assert list.length(mounted.routes) > 1
 }
 ```
+
+The explorer is at `/docs`, the recent requests at `/docs/requests` and the
+failed ones at `/docs/errors`. It exists only in development.
 
 ## Licence
 

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//// Hotspur's API docs: a development page for the documented routes.
+//// An API explorer for Hotspur apps: a development page for the documented
+//// routes.
 ////
 //// The page reads the app's OpenAPI document, lists each operation with its
 //// parameters and schemas, sends real requests from the browser, and shows
-//// the last 50 calls to documented routes. It is mounted only in
-//// development.
+//// the last 50 calls to documented routes and the failures among them. It
+//// is mounted only in development, where it adds its pages to the
+//// development dashboard.
+////
+//// `hotspur install blueprint` mounts it in `application.pooka`:
 ////
 //// ```pooka
 //// module main
@@ -17,8 +21,9 @@
 ////
 //// main() {
 ////   let routes = [app.get("/books", fn(_request) { http.json(200, "[]") })]
-////   let routes = blueprint.mount("/docs", "Catalogue API", routes, app.Environment.Development)
-////   assert list.length(routes) > 1
+////   let application = app.Application(routes, [], [], app.Environment.Development, False)
+////   let mounted = blueprint.mount(application)
+////   assert list.length(mounted.routes) > 1
 //// }
 //// ```
 
@@ -29,6 +34,7 @@ import hotspur/inspection
 import hotspur/development
 import hotspur/diagnostics
 import hotspur/theme
+import hotspur/tools as registry
 import pooka/otp/system
 import pooka/file
 import pooka/bit_array
@@ -228,9 +234,38 @@ _resolve(history: _History, id: String, resolved: Bool) -> Bool {
   }
 }
 
-/// Serve the API docs at `base` in development, ahead of the routes they
-/// describe. In test and production, and for a base that is not a plain
-/// path (`/docs`, `/api/docs`), the routes come back unchanged.
+/// Mount the explorer at `/docs`, titled with the app's package name.
+/// `hotspur install blueprint` writes this call into `application.pooka`.
+///
+/// ```pooka
+/// module main
+///
+/// import hotspur as app
+/// import pooka/http
+/// import blueprint
+///
+/// main() {
+///   let routes = [app.get("/books", fn(_request) { http.json(200, "[]") })]
+///   let application = app.Application(routes, [], [], app.Environment.Test, False)
+///   // Outside development the app is unchanged.
+///   assert blueprint.mount(application).routes == routes
+/// }
+/// ```
+mount(application: app.Application) -> app.Application {
+  mount_at("/docs", inspection.package_name(), application)
+}
+
+/// `mount`, at `base` and titled `title`.
+mount_at(base: String, title: String, application: app.Application) -> app.Application {
+  application.with_routes(
+    routes(base, title, application.routes, application.environment)
+  )
+}
+
+/// The explorer's routes at `base` followed by `routes`, in development: the
+/// explorer, the recent requests at `base/requests` and the failed ones at
+/// `base/errors`. In test and production, and for a base that is not a
+/// plain path (`/docs`, `/api/docs`), `routes` come back unchanged.
 ///
 /// ```pooka
 /// module main
@@ -242,21 +277,20 @@ _resolve(history: _History, id: String, resolved: Bool) -> Bool {
 ///
 /// main() {
 ///   let routes = [app.get("/books", fn(_request) { http.json(200, "[]") })]
-///   let routes = blueprint.mount("/docs", "Catalogue API", routes, app.Environment.Development)
+///   let routes = blueprint.routes("/docs", "Catalogue API", routes, app.Environment.Development)
 ///   assert list.length(routes) > 1
 /// }
 /// ```
-mount(
+routes(
   base: String,
   title: String,
   routes: List(app.Route),
   environment: app.Environment
 ) -> List(app.Route) {
-  mount_tools(base, "", title, routes, environment)
+  _routes(base, base, title, routes, environment)
 }
 
-/// Mount the explorer and its request tools on distinct pages.
-mount_tools(
+_routes(
   base: String,
   tools: String,
   title: String,
@@ -270,6 +304,25 @@ mount_tools(
   match environment == app.Environment.Development && _valid_base(base) {
     False -> routes
     True -> {
+      registry.register(
+        registry.Tool(
+          base,
+          "{ }",
+          "API docs",
+          "Browse and try documented endpoints"
+        )
+      )
+      registry.register(
+        registry.Tool(monitor, "⇄", "Requests", "Inspect recent HTTP requests")
+      )
+      registry.register(
+        registry.Tool(
+          base + "/errors",
+          "!",
+          "Failed requests",
+          "Group recent failures and mark them resolved"
+        )
+      )
       let history = _history()
       let specification = json.encode(inspection.openapi(routes, title))
       let api = list.map(routes, fn(route) {
@@ -342,7 +395,7 @@ _error_routes(base: String, tools: String, monitor: String, history: _History) -
             tools,
             monitor,
             "Error detail",
-            "<a class=\"raw\" href=\"" + tools + "/errors\">Back to error tracker</a>",
+            "<a class=\"raw\" href=\"" + tools + "/errors\">Back to failed requests</a>",
             "<main class=\"sheet incident\" id=\"error-detail\" data-id=\"" +
             development.escape_html(id) + "\"><p role=\"status\">Loading error…</p></main>"
           )
@@ -553,7 +606,7 @@ _page(base: String, tools: String, monitor: String, title: String) -> http.Respo
 _monitor_page(base: String, tools: String, monitor: String, failures: Bool) -> http.Response {
   let #(title, filters, columns, mode) = match failures {
     True -> #(
-      "Error tracker",
+      "Failed requests",
       "<div class=\"error-filters\"><label>Search errors<input id=\"error-search\" type=\"search\" placeholder=\"Category or route\"></label>" +
       "<label>Status<select id=\"request-filter\"><option value=\"all\">All statuses</option><option value=\"unresolved\">Unresolved</option><option value=\"resolved\">Resolved</option></select></label></div>",
       "<th scope=\"col\">Error</th><th scope=\"col\">Last seen</th><th scope=\"col\">Occurrences</th><th scope=\"col\">Status</th>",
@@ -588,9 +641,9 @@ _shell(
   link: String,
   content: String
 ) -> http.Response {
-  let home = match tools {
-    "" -> ""
-    _ -> "<a class=\"raw\" href=\"" + tools + "\">Development tools</a> "
+  let home = match registry.dashboard() {
+    Some(dashboard) -> "<a class=\"raw\" href=\"" + dashboard + "\">Development tools</a> "
+    None -> ""
   }
   http.html(
     200,

@@ -1,5 +1,5 @@
 name = "blueprint"
-version = "0.1.0"
+version = "0.2.0"
 description = "An interactive explorer for a Hotspur app's OpenAPI document"
 licences = ["Apache-2.0"]
 repository = { type = "github", user = "thehotspur", repo = "blueprint" }
@@ -9,7 +9,7 @@ links = [
 ]
 
 [dependencies]
-hotspur = ">= 0.1.0 and < 0.2.0"
+hotspur = ">= 0.2.0 and < 1.0.0"
 pooka_stdlib = ">= 0.6.0 and < 1.0.0"
 pooka_http = ">= 1.0.0 and < 2.0.0"
 pooka_json = ">= 1.0.0 and < 2.0.0"

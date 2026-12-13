@@ -1,30 +1,96 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Public functions of the spurs that the feature tests reach only
-// indirectly.
+// mount and mount_at, which hotspur install writes into application.pooka.
 
 module surface_test
 
 import hotspur as app
+import hotspur/tools.{Tool}
 import pooka/http
 import pooka/list
+import pooka/string
 import blueprint
 
-test "the API explorer can sit apart from its tools" {
-  let routes = [app.get("/books", fn(_request) { http.json(200, "[]") })]
-  let mounted = blueprint.mount_tools(
-    "/docs",
-    "/docs/tools",
-    "Catalogue API",
-    routes,
-    app.Environment.Development
+_books() -> List(app.Route) {
+  [app.get("/books", fn(_request) { http.json(200, "[]") })]
+}
+
+test "mount puts the explorer at /docs in development" {
+  let application = app.Application(
+    _books(),
+    [],
+    [],
+    app.Environment.Development,
+    False
   )
-  assert list.length(mounted) > list.length(routes)
-  assert blueprint.mount_tools(
-    "/docs",
-    "/docs/tools",
-    "Catalogue API",
-    routes,
-    app.Environment.Production
-  ) == routes
+  let mounted = blueprint.mount(application)
+  let paths = list.map(mounted.routes, fn(route: app.Route) { route.path })
+  assert list.contains(paths, "/docs")
+  assert list.contains(paths, "/docs/requests")
+  assert list.contains(paths, "/docs/errors")
+  assert list.contains(paths, "/books")
+}
+
+test "mount_at uses its own path and keeps an API app an API app" {
+  let application = app.Application(
+    _books(),
+    [],
+    [],
+    app.Environment.Development,
+    False
+  ).as_api()
+  let mounted = blueprint.mount_at("/api/docs", "Books", application)
+  assert !mounted.html_errors()
+  let paths = list.map(mounted.routes, fn(route: app.Route) { route.path })
+  assert list.contains(paths, "/api/docs")
+  assert list.contains(paths, "/api/docs/openapi.json")
+}
+
+test "outside development the app is unchanged and nothing is registered" {
+  list.each(
+    [app.Environment.Test, app.Environment.Production],
+    fn(environment) {
+      let application = app.Application(_books(), [], [], environment, False)
+      assert blueprint.mount_at("/quiet-docs", "Books", application).routes == _books()
+    }
+  )
+  assert tools.find("/quiet-docs") == None
+}
+
+test "in development its pages join the dashboard" {
+  let application = app.Application(
+    _books(),
+    [],
+    [],
+    app.Environment.Development,
+    False
+  )
+  let _ = blueprint.mount_at("/card-docs", "Books", application)
+  let assert Some(docs) = tools.find("/card-docs")
+  assert docs.title == "API docs"
+  let assert Some(requests) = tools.find("/card-docs/requests")
+  assert requests.title == "Requests"
+  let assert Some(failures) = tools.find("/card-docs/errors")
+  assert failures.title == "Failed requests"
+}
+
+test "its pages link to the dashboard only when there is one" {
+  let application = app.Application(
+    _books(),
+    [],
+    [],
+    app.Environment.Development,
+    False
+  )
+  let handle = app.handler(
+    blueprint.mount_at("/link-docs", "Books", application)
+  )
+  let assert Ok(request) = http.get("http://127.0.0.1/link-docs")
+  let assert Ok(page) = handle(request).text()
+  assert string.contains(page, "Development tools") == (
+    tools.dashboard() != None
+  )
+  tools.set_dashboard("/dev")
+  let assert Ok(again) = handle(request).text()
+  assert string.contains(again, "href=\"/dev\">Development tools</a>")
 }
